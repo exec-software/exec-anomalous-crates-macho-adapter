@@ -23,6 +23,14 @@ Match every load by its complete install name in a two-file catalog.
 An install name is an opaque key of the form `@rpath/name.dylib`.
 The adapter opens no files and performs no path expansion.
 
+Clang 18 and LLD produced two valid client code alignments from the
+same C source. The `-Os` build used a one-byte boundary and entry
+offset `0x3f8`. The `-O0` and `-O2` builds used a 16-byte boundary
+and entry offset `0x400`. Accept only exponents 0 and 4 for discovery
+client `__TEXT,__text`. Check the file offset against that alignment,
+require the matching VM address and keep all section, page and entry
+bounds. Keep the original link and startup client policies unchanged.
+
 The graph must contain exactly one distinct library-to-library edge
 ending at a leaf. Follow that edge for startup order, then match each
 client import ordinal to its own load command. Only the three-import
@@ -55,4 +63,7 @@ catalog and load order, shifted entry and section addresses, and both
 allowed import sets. Reject missing, duplicate, unreachable and cyclic
 providers, misdirected ordinals and out-of-section entries. The real
 LLD checks compare both clients at seeds 96 and 320 in both catalog
-orders. Run Clippy for the host and the freestanding target.
+orders. Repeat with a three-import client compiled at `-O0`, `-O2`
+and `-Os`. Confirm that changing only the declared alignment cannot
+admit a misaligned section or an unsupported exponent. Run Clippy
+for the host and the freestanding target.

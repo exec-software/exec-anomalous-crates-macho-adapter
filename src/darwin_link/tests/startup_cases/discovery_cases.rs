@@ -94,6 +94,42 @@ fn transitive_dependency_moves_independently_of_the_client_and_other_library() {
 }
 
 #[test]
+fn discovery_accepts_byte_and_sixteen_byte_aligned_client_text_only() {
+    let (b, r) = (dylib(true), dylib(false));
+    for mut c in [indirect(), executable()] {
+        let expected = discover(&c, [&b, &r], 96).unwrap();
+        for exponent in [0, 4] {
+            fields(&mut c, 228, &[exponent]);
+            assert_eq!(discover(&c, [&b, &r], 96), Ok(expected));
+        }
+        for exponent in [1, 2, 3, 5, 64, u32::MAX] {
+            fields(&mut c, 228, &[exponent]);
+            assert_eq!(discover(&c, [&b, &r], 96), Err(link_error::section));
+        }
+        // Move code eight bytes earlier, keeping the entry, stubs and
+        // absolute address consistent. Only byte alignment is now valid.
+        word(&mut c, 208, client_base + 1016);
+        fields(&mut c, 224, &[1016, 0]);
+        assert!(discover(&c, [&b, &r], 96).is_ok());
+        fields(&mut c, 228, &[4]);
+        assert_eq!(discover(&c, [&b, &r], 96), Err(link_error::section));
+    }
+}
+
+#[test]
+fn the_original_pair_and_startup_still_require_byte_alignment() {
+    let mut pair = client();
+    fields(&mut pair, 228, &[4]);
+    assert_eq!(resolve(&pair, &library(), base), Err(link_error::section));
+    let mut c = executable();
+    fields(&mut c, 228, &[4]);
+    assert_eq!(
+        plan(&c, &dylib(true), &dylib(false)),
+        Err(link_error::section)
+    );
+}
+
+#[test]
 fn catalog_keys_are_matched_across_images_and_never_interpreted_as_paths() {
     let (mut c, mut b, mut r) = (executable(), dylib(true), dylib(false));
     let expected = discover(&c, [&b, &r], 96).unwrap();

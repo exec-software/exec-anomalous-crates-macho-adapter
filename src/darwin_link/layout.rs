@@ -79,11 +79,19 @@ pub(super) fn section(
     Ok(file..end)
 }
 
+pub(super) enum text_profile {
+    library,
+    client,
+    #[cfg(feature = "darwin_discovery")]
+    discovery,
+}
+
 pub(super) fn text<'a>(
     list: &mut commands<'a>,
-    client: bool,
-    base: u64,
+    profile: text_profile,
 ) -> result<(Range<u64>, &'a [u8])> {
+    let client = !matches!(profile, text_profile::library);
+    let base = if client { client_base } else { 0 };
     if client {
         region(
             list,
@@ -102,13 +110,24 @@ pub(super) fn text<'a>(
         vm_prot_read | vm_prot_execute,
         if client { 3 } else { 1 },
     )?;
+    // Clang's size and speed optimizations can produce different x86-64
+    // function alignment. Check the exponent before section shifts by it.
+    let align = match profile {
+        text_profile::library => 4,
+        text_profile::client => 0,
+        #[cfg(feature = "darwin_discovery")]
+        text_profile::discovery => match u32_at(text, 52)? {
+            value @ (0 | 4) => value,
+            _ => return Err(link_error::section),
+        },
+    };
     let code = section(
         &text[..80],
         b"__TEXT",
         b"__text",
         base,
         0x8000_0400,
-        if client { 0 } else { 4 },
+        align,
         (0, 0),
     )?;
     if code.start < list.end as u64 {
@@ -306,13 +325,13 @@ pub(super) fn entry(list: &mut commands<'_>) -> result<u64> {
 
 // Leave the dependency list to the calling profile.
 pub(super) fn prefix(bytes: &[u8], client: bool) -> result<(metadata<'_>, commands<'_>)> {
-    let (base, pages, counts) = if client {
-        (client_base, 2, (Some(4), 0, 3))
+    let (profile, base, pages, counts) = if client {
+        (text_profile::client, client_base, 2, (Some(4), 0, 3))
     } else {
-        (0, 1, (Some(3), 3, 0))
+        (text_profile::library, 0, 1, (Some(3), 3, 0))
     };
     let mut list = header(bytes, client, pages)?;
-    let (code, text) = text(&mut list, client, base)?;
+    let (code, text) = text(&mut list, profile)?;
     if client {
         client_sections(&mut list, text, code.end, 3)?;
     }

@@ -103,7 +103,7 @@ fn valid_id(name: &[u8]) -> bool {
 pub fn resolve(client: &[u8], catalog: [&[u8]; 2], seed: u64) -> result<discovery_plan> {
     let [c, d, r] = bases(seed);
     let mut list = layout::header(client, true, 2)?;
-    let (code, text) = layout::text(&mut list, true, client_base)?;
+    let (code, text) = layout::text(&mut list, layout::text_profile::discovery)?;
     // reserved1 of __stubs follows one indirect entry per GOT slot.
     // Validate the same count in both section sizes, the indirect table,
     // the chain header and the entire walk before returning a plan.

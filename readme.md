@@ -75,15 +75,18 @@ or import `___error` from reply as well. In both cases bindings requires
 reply, so the reply initializer runs first. The resolver follows each
 ordinal to an exact catalog key and returns both library indices.
 
-The executable entry and section extents come from the files. All
-three bases slide within one 2 MiB window above `0x100000000`. The
-returned `images` array holds the client, bindings and reply placements
-in address order. Each `span` contains absolute user addresses with an
-exclusive end. The `constant` span covers the entire `__TEXT,__const`
-section, including any string terminator. Use `plan.client()` for the
-client slots, `plan.ny` for the library import, and `plan.rebase` for
-the local pointer. The caller must validate its own reservations and
-apply every update before publication.
+The executable entry and section extents come from the files. The
+discovery client may declare one-byte or 16-byte alignment for its
+`__TEXT,__text` section. The file offset and virtual address must
+respect that alignment. All three bases slide within one 2 MiB window
+above `0x100000000`. The returned `images` array holds the client,
+bindings and reply placements in address order. Each `span` contains
+absolute user addresses with an exclusive end. The `constant` span
+covers the entire `__TEXT,__const` section, including any string
+terminator. Use `plan.client()` for the client slots, `plan.ny` for the
+library import, and `plan.rebase` for the local pointer.
+The caller must validate its own reservations and apply every update
+before publication.
 
 [ADR 0001](docs/adr/0001-discover-darwin-runtime-dependencies.md)
 explains the placement formula and catalog restrictions. Seeds are
