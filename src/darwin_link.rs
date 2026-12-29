@@ -108,14 +108,24 @@ fn bind_client(
     targets: [u64; slots],
     ordinals: [u32; slots],
 ) -> result<link_plan> {
-    check_fixups(executable.fixups, 4, 3)?;
-    let mut imports = [symbol::error; slots];
-    for (out, (name, ordinal)) in imports
-        .iter_mut()
-        .zip(import_records::<slots>(executable.fixups)?)
-    {
+    Ok(link_plan {
+        entry: client_base + executable.code.start,
+        bindings: bind_slots(client, executable.fixups, targets, ordinals, got_base)?,
+    })
+}
+
+fn bind_slots<const N: usize>(
+    client: &[u8],
+    fixups: &[u8],
+    targets: [u64; slots],
+    ordinals: [u32; slots],
+    got: u64,
+) -> result<[binding; N]> {
+    check_fixups(fixups, 4, N as u32)?;
+    let mut imports = [symbol::error; N];
+    for (out, (name, ordinal)) in imports.iter_mut().zip(import_records::<N>(fixups)?) {
         *out = symbol::parse(name).ok_or(link_error::import)?;
-        if ordinal != ordinals[*out as usize] {
+        if ordinal == 0 || ordinal != ordinals[*out as usize] {
             return Err(link_error::import);
         }
     }
@@ -123,21 +133,21 @@ fn bind_client(
         slot: 0,
         target: 0,
         symbol: symbol::error,
-    }; slots];
+    }; N];
     for (i, out) in bindings.iter_mut().enumerate() {
         let offset = i * 8;
         let word = u64_at(client, page_bytes as usize + offset)?;
         // DYLD_CHAINED_PTR_64 bind. The next field counts four-byte strides.
         // A single chain must cover the entire GOT exactly once. Require
         // zero addend and reserved bits, and a terminating last word.
-        let next = if i + 1 == slots { 0 } else { 2 };
+        let next = if i + 1 == N { 0 } else { 2 };
         let index = (word & 0xff_ffff) as usize;
-        if word != (1 << 63 | next << 51 | index as u64) || index >= slots {
+        if word != (1 << 63 | next << 51 | index as u64) || index >= N {
             return Err(link_error::chain);
         }
         let name = imports[index];
         *out = binding {
-            slot: got_base + offset as u64,
+            slot: got + offset as u64,
             target: targets[name as usize],
             symbol: name,
         };
@@ -145,10 +155,7 @@ fn bind_client(
     if !distinct(bindings.map(|b| b.symbol)) {
         return Err(link_error::chain);
     }
-    Ok(link_plan {
-        entry: client_base + executable.code.start,
-        bindings,
-    })
+    Ok(bindings)
 }
 
 fn distinct<T: Eq, const N: usize>(values: [T; N]) -> bool {

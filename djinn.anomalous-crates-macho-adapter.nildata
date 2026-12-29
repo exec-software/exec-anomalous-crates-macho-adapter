@@ -2,7 +2,7 @@ nildata 1
 object
   schema is "djinn.project.v1"
   name is "anomalous-crates-macho-adapter"
-  version is "v1-rc.3"
+  version is "v1-rc.4"
   build is an object
     driver is "project-unit"
     licenseFile is "license"
@@ -10,6 +10,7 @@ object
     packageFiles is an array
       item is "Cargo.toml"
       item is "readme.md"
+      item is "docs"
       item is "src"
       item is "tests"
     end array

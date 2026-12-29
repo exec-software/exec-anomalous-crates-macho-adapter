@@ -23,6 +23,10 @@ pub mod darwin_link;
 #[cfg(feature = "darwin_startup")]
 pub use darwin_link::startup as darwin_startup;
 
+/// Inert discovery and placement for one PIE and its in-memory library catalog.
+#[cfg(feature = "darwin_discovery")]
+pub use darwin_link::startup::discovery as darwin_discovery;
+
 /// Darwin trap numbering and its carry-flag return contract. Separate from the
 /// image geometry: a loader needs the geometry without the trap ABI.
 #[cfg(feature = "darwin_trap")]

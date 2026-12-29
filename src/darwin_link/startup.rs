@@ -6,6 +6,9 @@
 use super::*;
 use crate::{lc_id_dylib, lc_load_dylib, vm_prot_execute, vm_prot_read, vm_prot_write};
 
+#[cfg(feature = "darwin_discovery")]
+pub mod discovery;
+
 const reply_name: &[u8] = b"@rpath/libanomalous_reply.dylib";
 const write_result: &[u8] = b"_anomalous_darwin_system__exec_anomalous_darwin_write_result";
 
@@ -41,6 +44,10 @@ struct library<'a> {
     init: u64,
     exports: [u64; 2],
     slot: u64,
+    #[cfg(feature = "darwin_discovery")]
+    code: Range<u64>,
+    #[cfg(feature = "darwin_discovery")]
+    secondary: Range<u64>,
 }
 
 /// Resolve the fixed three-image profile, matching libraries by install
@@ -61,15 +68,15 @@ pub fn resolve(client: &[u8], libraries: [(&[u8], u64); 2]) -> result<startup_pl
         layout::dependency(&mut list, lc_load_dylib)?,
     ];
     layout::finish(list)?;
-    let a = read_library(a, a_base)?;
-    let b = read_library(b, b_base)?;
-    // The only admitted graph has a single edge between libraries. Its
-    // destination is the leaf, independent of file and load-command order.
-    let (reply, bindings, target) = match (&a.pointer, &b.pointer) {
-        (pointer::bind(id), pointer::rebase(target)) if *id == b.id => (&b, &a, *target),
-        (pointer::rebase(target), pointer::bind(id)) if *id == a.id => (&a, &b, *target),
-        _ => return Err(link_error::identity),
-    };
+    let catalog = [
+        read_library(a, a_base, Some(3))?,
+        read_library(b, b_base, Some(3))?,
+    ];
+    let ([d, r], target) = dependency_order(&catalog)?;
+    let (bindings, reply) = (&catalog[d], &catalog[r]);
+    if bindings.id != install_name || reply.id != reply_name {
+        return Err(link_error::identity);
+    }
     let ordinal = |id: &[u8]| {
         loads
             .iter()
@@ -96,7 +103,22 @@ pub fn resolve(client: &[u8], libraries: [(&[u8], u64); 2]) -> result<startup_pl
     })
 }
 
-fn read_library(bytes: &[u8], base: u64) -> result<library<'_>> {
+// Resolve the one library-to-library edge. The result identifies the
+// dependent, its dependency and the target of the latter's rebase.
+// Both libraries must have distinct IDs. A self-edge, a cycle or a
+// missing leaf cannot produce a complete initialization order.
+fn dependency_order([a, b]: &[library<'_>; 2]) -> result<([usize; 2], u64)> {
+    if a.id == b.id {
+        return Err(link_error::identity);
+    }
+    match (&a.pointer, &b.pointer) {
+        (pointer::bind(id), pointer::rebase(target)) if *id == b.id => Ok(([0, 1], *target)),
+        (pointer::rebase(target), pointer::bind(id)) if *id == a.id => Ok(([1, 0], *target)),
+        _ => Err(link_error::identity),
+    }
+}
+
+fn read_library(bytes: &[u8], base: u64, locals: Option<u32>) -> result<library<'_>> {
     let mut list = layout::header(bytes, false, 2)?;
     let text = layout::region(
         &mut list,
@@ -157,11 +179,17 @@ fn read_library(bytes: &[u8], base: u64) -> result<library<'_>> {
     }
     let word = u64_at(bytes, ptr.start as usize)?;
     let imports = u32::from(binds);
-    let metadata = layout::linkedit(&mut list, 0, 2 * page_bytes, code.clone(), (3, 2, imports))?;
+    let metadata = layout::linkedit(
+        &mut list,
+        0,
+        2 * page_bytes,
+        code.clone(),
+        (locals, 2, imports),
+    )?;
     let id = layout::dependency(&mut list, lc_id_dylib)?;
     layout::build_version(&mut list)?;
     check_fixups(metadata.fixups, 3, imports)?;
-    let (pointer, names) = if binds {
+    let (pointer, names, _secondary) = if binds {
         let stubs = layout::section(
             &text[80..160],
             b"__TEXT",
@@ -174,9 +202,6 @@ fn read_library(bytes: &[u8], base: u64) -> result<library<'_>> {
         if stubs.start < code.end || stubs.end > init.start || stubs.end - stubs.start != 6 {
             return Err(link_error::section);
         }
-        if id != install_name {
-            return Err(link_error::identity);
-        }
         let load = layout::dependency(&mut list, lc_load_dylib)?;
         if import_records::<1>(metadata.fixups)? != [(write_result, 1)] {
             return Err(link_error::import);
@@ -185,11 +210,12 @@ fn read_library(bytes: &[u8], base: u64) -> result<library<'_>> {
         if word != 1 << 63 {
             return Err(link_error::chain);
         }
-        (pointer::bind(load), [client_names[1], client_names[2]])
+        (
+            pointer::bind(load),
+            [client_names[1], client_names[2]],
+            stubs,
+        )
     } else {
-        if id != reply_name {
-            return Err(link_error::identity);
-        }
         let constant = layout::section(&text[160..], b"__TEXT", b"__const", 0, 0, 3, (0, 0))?;
         if constant.start < init.end || constant.end - constant.start != 8 {
             return Err(link_error::section);
@@ -202,10 +228,11 @@ fn read_library(bytes: &[u8], base: u64) -> result<library<'_>> {
         (
             pointer::rebase(base + word),
             [client_names[0], write_result],
+            constant,
         )
     };
     layout::finish(list)?;
-    let targets = exports(metadata.trie, code, names)?;
+    let targets = exports(metadata.trie, metadata.code, names)?;
     if targets.contains(&pc) {
         return Err(link_error::entry);
     }
@@ -215,5 +242,9 @@ fn read_library(bytes: &[u8], base: u64) -> result<library<'_>> {
         init: base + pc,
         exports: targets.map(|address| base + address),
         slot: base + ptr.start,
+        #[cfg(feature = "darwin_discovery")]
+        code,
+        #[cfg(feature = "darwin_discovery")]
+        secondary: _secondary,
     })
 }

@@ -79,7 +79,11 @@ pub(super) fn section(
     Ok(file..end)
 }
 
-fn sections(list: &mut commands<'_>, client: bool, base: u64) -> result<Range<u64>> {
+pub(super) fn text<'a>(
+    list: &mut commands<'a>,
+    client: bool,
+    base: u64,
+) -> result<(Range<u64>, &'a [u8])> {
     if client {
         region(
             list,
@@ -110,35 +114,43 @@ fn sections(list: &mut commands<'_>, client: bool, base: u64) -> result<Range<u6
     if code.start < list.end as u64 {
         return Err(link_error::section);
     }
-    if client {
-        let stubs = section(
-            &text[80..160],
-            b"__TEXT",
-            b"__stubs",
-            base,
-            0x8000_0408,
-            2,
-            (3, 6),
-        )?;
-        let data = section(&text[160..], b"__TEXT", b"__const", base, 0, 0, (0, 0))?;
-        let got = region(
-            list,
-            b"__DATA_CONST",
-            (base + page_bytes, page_bytes),
-            (page_bytes, page_bytes),
-            vm_prot_read | vm_prot_write,
-            1,
-        )?;
-        let pointers = section(got, b"__DATA_CONST", b"__got", base, 6, 3, (0, 0))?;
-        if stubs.start < code.end
-            || stubs.end - stubs.start != 18
-            || data.start < stubs.end
-            || pointers != (page_bytes..page_bytes + 24)
-        {
-            return Err(link_error::section);
-        }
+    Ok((code, text))
+}
+
+pub(super) fn client_sections(
+    list: &mut commands<'_>,
+    text: &[u8],
+    end_of_code: u64,
+    imports: u32,
+) -> result<(Range<u64>, Range<u64>)> {
+    let base = client_base;
+    let stubs = section(
+        &text[80..160],
+        b"__TEXT",
+        b"__stubs",
+        base,
+        0x8000_0408,
+        2,
+        (imports, 6),
+    )?;
+    let data = section(&text[160..], b"__TEXT", b"__const", base, 0, 0, (0, 0))?;
+    let got = region(
+        list,
+        b"__DATA_CONST",
+        (base + page_bytes, page_bytes),
+        (page_bytes, page_bytes),
+        vm_prot_read | vm_prot_write,
+        1,
+    )?;
+    let pointers = section(got, b"__DATA_CONST", b"__got", base, 6, 3, (0, 0))?;
+    if stubs.start < end_of_code
+        || stubs.end - stubs.start != 6 * u64::from(imports)
+        || data.start < stubs.end
+        || pointers != (page_bytes..page_bytes + 8 * u64::from(imports))
+    {
+        return Err(link_error::section);
     }
-    Ok(code)
+    Ok((stubs, data))
 }
 
 // The two blobs used by the linker must precede the symbol tables and
@@ -162,10 +174,16 @@ fn blob<'a>(list: &mut commands<'a>, kind: u32, cursor: &mut usize) -> result<&'
 fn tables(
     list: &mut commands<'_>,
     cursor: usize,
-    (locals, exports, imports): (u32, u32, u32),
+    (expected_locals, exports, imports): (Option<u32>, u32, u32),
 ) -> result<()> {
     let sym = take(list, lc_symtab, 24)?.bytes;
     let dynamic = take(list, lc_dysymtab, 80)?.bytes;
+    let locals = u32_at(dynamic, 12)?;
+    // Local symbol counts vary across compilation units. A single
+    // link-edit page bounds every diagnostic table and all arithmetic.
+    if expected_locals.is_some_and(|n| n != locals) || u64::from(locals) > page_bytes / 16 {
+        return Err(link_error::linkedit);
+    }
     let symbols = locals + exports + imports;
     let indirect = cursor as u32 + 16 * symbols;
     let strings = indirect + 8 * imports;
@@ -174,7 +192,6 @@ fn tables(
         || u32_at(sym, 16)? != strings
         || u32_at(sym, 20)? as u64 + strings as u64 != list.bytes.len() as u64
         || u32_at(dynamic, 8)? != 0
-        || u32_at(dynamic, 12)? != locals
         || u32_at(dynamic, 16)? != locals
         || u32_at(dynamic, 20)? != exports
         || u32_at(dynamic, 24)? != locals + exports
@@ -232,7 +249,7 @@ pub(super) fn linkedit<'a>(
     base: u64,
     offset: u64,
     code: Range<u64>,
-    counts: (u32, u32, u32),
+    counts: (Option<u32>, u32, u32),
 ) -> result<metadata<'a>> {
     let bytes = list.bytes;
     let bytes_left = bytes.len() as u64 - offset;
@@ -274,30 +291,41 @@ pub(super) fn finish(list: commands<'_>) -> result<()> {
     Ok(())
 }
 
+pub(super) fn entry(list: &mut commands<'_>) -> result<u64> {
+    let loader = take(list, lc_load_dylinker, 32)?;
+    if u32_at(loader.bytes, 8)? != 12 || !padded(&loader.bytes[12..], b"/usr/lib/dyld") {
+        return Err(link_error::identity);
+    }
+    build_version(list)?;
+    let main = take(list, lc_main, 24)?.bytes;
+    if u64_at(main, 16)? != 0 {
+        return Err(link_error::entry);
+    }
+    Ok(u64_at(main, 8)?)
+}
+
 // Leave the dependency list to the calling profile.
 pub(super) fn prefix(bytes: &[u8], client: bool) -> result<(metadata<'_>, commands<'_>)> {
     let (base, pages, counts) = if client {
-        (client_base, 2, (4, 0, 3))
+        (client_base, 2, (Some(4), 0, 3))
     } else {
-        (0, 1, (3, 3, 0))
+        (0, 1, (Some(3), 3, 0))
     };
     let mut list = header(bytes, client, pages)?;
-    let code = sections(&mut list, client, base)?;
+    let (code, text) = text(&mut list, client, base)?;
+    if client {
+        client_sections(&mut list, text, code.end, 3)?;
+    }
     let metadata = linkedit(&mut list, base, pages * page_bytes, code, counts)?;
     if client {
-        let loader = take(&mut list, lc_load_dylinker, 32)?;
-        if u32_at(loader.bytes, 8)? != 12 || !padded(&loader.bytes[12..], b"/usr/lib/dyld") {
-            return Err(link_error::identity);
-        }
-    } else if dependency(&mut list, lc_id_dylib)? != install_name {
-        return Err(link_error::identity);
-    }
-    build_version(&mut list)?;
-    if client {
-        let main = take(&mut list, lc_main, 24)?.bytes;
-        if u64_at(main, 8)? != metadata.code.start || u64_at(main, 16)? != 0 {
+        if entry(&mut list)? != metadata.code.start {
             return Err(link_error::entry);
         }
+    } else {
+        if dependency(&mut list, lc_id_dylib)? != install_name {
+            return Err(link_error::identity);
+        }
+        build_version(&mut list)?;
     }
     Ok((metadata, list))
 }

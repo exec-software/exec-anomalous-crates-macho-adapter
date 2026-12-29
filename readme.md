@@ -9,8 +9,9 @@ The default API inspects thin images, universal archives and identity
 commands. Enable `darwin_trap` for the x86-64 trap and carry conventions.
 The separate `darwin_link` feature resolves a single pair of project-built
 images in memory. Enable `darwin_startup` for the two-library profile.
-It includes `darwin_link`. No feature opens files, maps pages or runs
-guest code.
+It includes `darwin_link`. Enable `darwin_discovery` for in-memory
+dependency discovery and sliding. It includes `darwin_startup`.
+No feature opens files, maps pages or runs guest code.
 
 ## Dynamic client and library
 
@@ -65,6 +66,29 @@ and non-executable, and keeps link-edit data out of the guest. The
 startup shim at the executable entry receives the two PCs in R12 and
 R13 and calls them once in plan order before entering C.
 
+## Dependency discovery and image placement
+
+`darwin_discovery::resolve(client, [first, second], seed)` accepts a
+complete x86-64 PIE and an unordered catalog of the two runtime
+libraries. A client can import just `__exit` and `_write` from bindings
+or import `___error` from reply as well. In both cases bindings requires
+reply, so the reply initializer runs first. The resolver follows each
+ordinal to an exact catalog key and returns both library indices.
+
+The executable entry and section extents come from the files. All
+three bases slide within one 2 MiB window above `0x100000000`. The
+returned `images` array holds the client, bindings and reply placements
+in address order. Each `span` contains absolute user addresses with an
+exclusive end. The `constant` span covers the entire `__TEXT,__const`
+section, including any string terminator. Use `plan.client()` for the
+client slots, `plan.ny` for the library import, and `plan.rebase` for
+the local pointer. The caller must validate its own reservations and
+apply every update before publication.
+
+[ADR 0001](docs/adr/0001-discover-darwin-runtime-dependencies.md)
+explains the placement formula and catalog restrictions. Seeds are
+for reproducibility. No address randomization guarantee is implied.
+
 ## Build and test
 
 Run `./setup.sh --components` in the Anomalous root to fetch the reviewed
@@ -86,16 +110,17 @@ cargo test --locked -p anomalous-macho-adapter --all-features
 cargo clippy --locked -p anomalous-macho-adapter --all-features --target x86_64-unknown-none -- -D warnings
 ```
 
-Two opt-in tests read actual LLD output from the Darwin dimension.
-Build its `check-dynamic` and `check-startup` targets in separate output
-directories. Set the variables below to those absolute directories
+Three opt-in tests read actual LLD output from the Darwin dimension.
+Build its `check-dynamic`, `check-startup` and `check-discovery` targets
+in separate output directories. Set the variables below to those absolute directories
 and run from the Anomalous root. These tests check the linked offsets
 at two placements and exercise both orders of the library inputs.
 
 ```sh
 export DARWIN_PAIR_DIR=/path/to/target/dynamic
 export DARWIN_STARTUP_DIR=/path/to/target/startup
-cargo test --locked -p anomalous-macho-adapter --features darwin_startup --test linked -- --ignored
+export DARWIN_DISCOVERY_DIR=/path/to/target/discovery
+cargo test --locked -p anomalous-macho-adapter --features darwin_discovery --test linked -- --ignored
 ```
 
 ## Package the source

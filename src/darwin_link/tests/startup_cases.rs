@@ -268,3 +268,6 @@ fn every_startup_truncation_is_refused() {
         assert!(plan(&c, &b, &r[..len]).is_err());
     }
 }
+
+#[cfg(feature = "darwin_discovery")]
+mod discovery_cases;

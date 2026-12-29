@@ -75,3 +75,62 @@ fn linked_startup() {
         assert!(darwin_link::resolve(&c, &b, d).is_err());
     }
 }
+
+#[cfg(feature = "darwin_discovery")]
+#[test]
+#[ignore = "requires DARWIN_STARTUP_DIR and DARWIN_DISCOVERY_DIR from the runtime build"]
+fn linked_discovery() {
+    use anomalous_macho_adapter::darwin_discovery::{resolve, span};
+    let b = image("DARWIN_DISCOVERY_DIR", "libanomalous_darwin.dylib");
+    let r = image("DARWIN_DISCOVERY_DIR", "libanomalous_reply.dylib");
+    for (dir, start, end, stubs, message, direct) in [
+        ("DARWIN_STARTUP_DIR", 0x3f8, 0x4cc, 0x4cc, 0x4de, 2),
+        ("DARWIN_DISCOVERY_DIR", 0x3c0, 0x44d, 0x450, 0x45c, 1),
+    ] {
+        let c = image(dir, "consumer.macho");
+        for (seed, pages) in [(96, [97, 296, 350]), (320, [154, 316, 371])] {
+            let plan = resolve(&c, [&r, &b], seed).unwrap();
+            let [cp, dp, rp] = pages.map(|p| 0x1_0000_0000 + p * 4096);
+            assert_eq!(plan.images.map(|p| p.base), [cp, dp, rp]);
+            assert_eq!(plan.entry, cp + start);
+            assert_eq!(
+                plan.images[0].code,
+                span {
+                    start: cp + start,
+                    end: cp + end
+                }
+            );
+            assert_eq!(
+                plan.images[0].stubs,
+                Some(span {
+                    start: cp + stubs,
+                    end: cp + message
+                })
+            );
+            assert_eq!(
+                plan.images[0].constant,
+                Some(span {
+                    start: cp + message,
+                    end: cp + message + 11
+                })
+            );
+            assert_eq!(plan.initializers, [rp + 0x386, dp + 0x3bf]);
+            assert_eq!(plan.rebase.target, rp + 0x3b0);
+            assert_eq!(plan.rebase.slot, rp + 4096);
+            assert_eq!(plan.ny.target, rp + 0x350);
+            assert_eq!(plan.ny.slot, dp + 4096);
+            assert_eq!(plan.direct_count, direct);
+            assert_eq!(plan.library_indices, [1, 0]);
+            assert_eq!(plan.client().len(), direct + 1);
+            assert_eq!(plan.client()[0].target, dp + 0x3a7);
+            assert_eq!(plan.client()[direct].target, dp + 0x378);
+            if direct == 2 {
+                assert_eq!(plan.client()[1].target, rp + 0x340);
+            }
+            let mut swapped = resolve(&c, [&b, &r], seed).unwrap();
+            assert_eq!(swapped.library_indices, [0, 1]);
+            swapped.library_indices.reverse();
+            assert_eq!(plan, swapped);
+        }
+    }
+}
