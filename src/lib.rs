@@ -19,6 +19,10 @@
 #[cfg(feature = "darwin_link")]
 pub mod darwin_link;
 
+/// Inert plans for the two-library Darwin startup profile.
+#[cfg(feature = "darwin_startup")]
+pub use darwin_link::startup as darwin_startup;
+
 /// Darwin trap numbering and its carry-flag return contract. Separate from the
 /// image geometry: a loader needs the geometry without the trap ABI.
 #[cfg(feature = "darwin_trap")]

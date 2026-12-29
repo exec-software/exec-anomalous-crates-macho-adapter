@@ -353,3 +353,6 @@ fn trie_rejects_cycles_aliases_unsupported_flags_and_noncanonical_ulebs() {
         d[4144 + at] = original;
     }
 }
+
+#[cfg(feature = "darwin_startup")]
+mod startup_cases;

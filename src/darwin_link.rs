@@ -10,6 +10,8 @@ use crate::{page_bytes, u32_at, u64_at};
 use core::ops::Range;
 
 mod layout;
+#[cfg(feature = "darwin_startup")]
+pub mod startup;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +20,7 @@ const got_base: u64 = client_base + page_bytes;
 const user_limit: u64 = 0x8000_0000_0000;
 const install_name: &[u8] = b"@rpath/libanomalous_darwin.dylib";
 const slots: usize = 3;
+const client_names: [&[u8]; slots] = [b"___error", b"__exit", b"_write"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum symbol {
@@ -89,9 +92,33 @@ pub fn resolve(client: &[u8], library: &[u8], library_base: u64) -> result<link_
     }
     let executable = layout::read(client, true)?;
     let dylib = layout::read(library, false)?;
-    let imports = imports(executable.fixups)?;
-    check_fixups(dylib.fixups, false)?;
-    let targets = exports(dylib.trie, dylib.code)?;
+    check_fixups(dylib.fixups, 2, 0)?;
+    let targets = exports(dylib.trie, dylib.code, client_names)?;
+    bind_client(
+        client,
+        executable,
+        targets.map(|t| library_base + t),
+        [1; slots],
+    )
+}
+
+fn bind_client(
+    client: &[u8],
+    executable: layout::metadata<'_>,
+    targets: [u64; slots],
+    ordinals: [u32; slots],
+) -> result<link_plan> {
+    check_fixups(executable.fixups, 4, 3)?;
+    let mut imports = [symbol::error; slots];
+    for (out, (name, ordinal)) in imports
+        .iter_mut()
+        .zip(import_records::<slots>(executable.fixups)?)
+    {
+        *out = symbol::parse(name).ok_or(link_error::import)?;
+        if ordinal != ordinals[*out as usize] {
+            return Err(link_error::import);
+        }
+    }
     let mut bindings = [binding {
         slot: 0,
         target: 0,
@@ -111,7 +138,7 @@ pub fn resolve(client: &[u8], library: &[u8], library_base: u64) -> result<link_
         let name = imports[index];
         *out = binding {
             slot: got_base + offset as u64,
-            target: library_base + targets[name as usize],
+            target: targets[name as usize],
             symbol: name,
         };
     }
@@ -124,14 +151,22 @@ pub fn resolve(client: &[u8], library: &[u8], library_base: u64) -> result<link_
     })
 }
 
-fn distinct<T: Eq>([a, b, c]: [T; slots]) -> bool {
-    a != b && b != c && a != c
+fn distinct<T: Eq, const N: usize>(values: [T; N]) -> bool {
+    values
+        .iter()
+        .enumerate()
+        .all(|(i, value)| !values[..i].contains(value))
 }
 
-// LLD aligns the starts table to eight bytes. Only a single complete page
-// of chained binds is supported. The library must have no fixups at all.
-fn check_fixups(bytes: &[u8], client: bool) -> result<()> {
-    let (segments, count, imports) = if client { (4, 3, 80) } else { (2, 0, 48) };
+// LLD aligns the starts table to eight bytes. Any chain is confined to a
+// single __DATA_CONST page, always the segment before __LINKEDIT.
+fn check_fixups(bytes: &[u8], segments: u32, count: u32) -> result<()> {
+    let imports = match segments {
+        2 => 48, // the original library has no pointers
+        3 => 72, // startup dylib
+        4 => 80, // executable
+        _ => return Err(link_error::fixups),
+    };
     if u32_at(bytes, 0)? != 0
         || u32_at(bytes, 4)? != 32
         || u32_at(bytes, 8)? != imports
@@ -140,46 +175,50 @@ fn check_fixups(bytes: &[u8], client: bool) -> result<()> {
         || u32_at(bytes, 20)? != 1 // DYLD_CHAINED_IMPORT
         || u64_at(bytes, 24)? != 0 // uncompressed symbol strings and padding
         || u32_at(bytes, 32)? != segments
-        || u64_at(bytes, 36)? != 0
+        || u32_at(bytes, 36)? != 0
+        || (count == 0 && bytes.len() != imports as usize)
     {
         return Err(link_error::fixups);
     }
-    if !client {
-        return if bytes.len() == 48 && u32_at(bytes, 44)? == 0 {
+    if segments == 2 {
+        return if u64_at(bytes, 40)? == 0 {
             Ok(())
         } else {
             Err(link_error::fixups)
         };
     }
-    // Only __DATA_CONST (segment index 2) has a starts record. Its single
-    // chain starts at the first byte of the page, at the start of __got.
-    if u32_at(bytes, 44)? != 24
-        || u64_at(bytes, 48)? != 0
-        || u32_at(bytes, 56)? != 24
-        || u32_at(bytes, 60)? != (2 << 16 | page_bytes as u32)
-        || u64_at(bytes, 64)? != page_bytes
-        || u32_at(bytes, 72)? != 0
-        || u32_at(bytes, 76)? != 1
+    let start = imports as usize - 24;
+    let index = 36 + (segments as usize - 2) * 4;
+    if (segments == 4 && u32_at(bytes, 40)? != 0)
+        || u32_at(bytes, index)? as usize != start - 32
+        || bytes
+            .get(index + 4..start)
+            .is_none_or(|pad| pad.iter().any(|&b| b != 0))
+        || u32_at(bytes, start)? != 24
+        || u32_at(bytes, start + 4)? != (2 << 16 | page_bytes as u32)
+        || u64_at(bytes, start + 8)? != page_bytes
+        || u32_at(bytes, start + 16)? != 0
+        || u32_at(bytes, start + 20)? != 1
     {
         return Err(link_error::fixups);
     }
     Ok(())
 }
 
-fn imports(bytes: &[u8]) -> result<[symbol; slots]> {
-    check_fixups(bytes, true)?;
+fn import_records<const N: usize>(bytes: &[u8]) -> result<[(&[u8], u32); N]> {
     let records = u32_at(bytes, 8)? as usize;
     let names = bytes
         .get(u32_at(bytes, 12)? as usize..)
         .ok_or(link_error::import)?;
-    let mut imports = [symbol::error; slots];
+    let mut imports = [(&[][..], 0); N];
     let mut used = 0;
     let mut last = 0;
     for (i, name) in imports.iter_mut().enumerate() {
         let item = u32_at(bytes, records + i * 4)?;
-        // Ordinal one names our only dependency. Weak imports are excluded.
+        // Keep the two-level library ordinal. Callers check it against
+        // the actual load command for the provider of this symbol.
         let offset = (item >> 9) as usize;
-        if item & 0x1ff != 1 || (offset != 0 && names.get(offset - 1) != Some(&0)) {
+        if item & 0x100 != 0 || (offset != 0 && names.get(offset - 1) != Some(&0)) {
             return Err(link_error::import);
         }
         let tail = names.get(offset..).ok_or(link_error::import)?;
@@ -187,11 +226,11 @@ fn imports(bytes: &[u8]) -> result<[symbol; slots]> {
             .iter()
             .position(|&b| b == 0)
             .ok_or(link_error::import)?;
-        *name = symbol::parse(&tail[..end]).ok_or(link_error::import)?;
+        *name = (&tail[..end], item & 0xff);
         used += end + 1;
         last = last.max(offset + end + 1);
     }
-    if !distinct(imports)
+    if !distinct(imports.map(|(name, _)| name))
         || last != used
         || !names
             .get(used..)
@@ -219,20 +258,19 @@ fn uleb(bytes: &[u8], pos: &mut usize) -> result<usize> {
 }
 
 #[derive(Clone, Copy, Default)]
-struct node {
+struct node<'a> {
     offset: usize,
-    name: [u8; 8],
-    len: usize,
+    name: &'a [u8],
 }
 
 // Walk the compact, preorder trie emitted by LLD. Each child must begin
 // exactly where its predecessor ended. Refuse cycles, sharing, gaps and
 // overlapping records without recursion or a file-sized visited bitmap.
-fn exports(bytes: &[u8], code: Range<u64>) -> result<[u64; slots]> {
-    let mut pending = [node::default(); slots];
+fn exports<const N: usize>(bytes: &[u8], code: Range<u64>, names: [&[u8]; N]) -> result<[u64; N]> {
+    let mut pending = [node::default(); N];
     let mut count = 1;
     let mut pos = 0;
-    let mut targets = [0; slots];
+    let mut targets = [0; N];
     while count > 0 {
         count -= 1;
         let current = pending[count];
@@ -242,23 +280,26 @@ fn exports(bytes: &[u8], code: Range<u64>) -> result<[u64; slots]> {
         let length = uleb(bytes, &mut pos)?;
         if length != 0 {
             let end = pos + length;
-            let name = symbol::parse(&current.name[..current.len]).ok_or(link_error::export)?;
+            let name = names
+                .iter()
+                .position(|&v| v == current.name)
+                .ok_or(link_error::export)?;
             if uleb(bytes, &mut pos)? != 0 {
                 // ordinary, strong export
                 return Err(link_error::export);
             }
             let address = uleb(bytes, &mut pos)? as u64;
-            if pos != end || !code.contains(&address) || targets[name as usize] != 0 {
+            if pos != end || !code.contains(&address) || targets[name] != 0 {
                 return Err(link_error::export);
             }
-            targets[name as usize] = address;
+            targets[name] = address;
         }
         let children = *bytes.get(pos).ok_or(link_error::export)? as usize;
         pos += 1;
-        if (length == 0) != (children > 0) || count + children > slots {
+        if (length == 0) != (children > 0) || count + children > N {
             return Err(link_error::export);
         }
-        let mut initials = [0; slots];
+        let mut initials = [0; N];
         for (index, child) in pending[count..count + children]
             .iter_mut()
             .rev()
@@ -269,16 +310,20 @@ fn exports(bytes: &[u8], code: Range<u64>) -> result<[u64; slots]> {
                 .iter()
                 .position(|&b| b == 0)
                 .ok_or(link_error::export)?;
-            if len == 0
-                || current.len + len > current.name.len()
-                || initials[..index].contains(&tail[0])
-            {
+            if len == 0 || initials[..index].contains(&tail[0]) {
                 return Err(link_error::export);
             }
             initials[index] = tail[0];
-            *child = current;
-            child.len += len;
-            child.name[current.len..child.len].copy_from_slice(&tail[..len]);
+            // Retain a checked prefix of a requested name. This bounds the
+            // walk even for long Ny exports without copying names or allocating.
+            child.name = names
+                .iter()
+                .find_map(|candidate| {
+                    let rest = candidate.strip_prefix(current.name)?;
+                    rest.starts_with(&tail[..len])
+                        .then(|| &candidate[..current.name.len() + len])
+                })
+                .ok_or(link_error::export)?;
             pos += len + 1;
             child.offset = uleb(bytes, &mut pos)?;
         }

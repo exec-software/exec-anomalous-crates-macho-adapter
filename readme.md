@@ -8,7 +8,9 @@ unsafe code or a standard library. The crate mounts at
 The default API inspects thin images, universal archives and identity
 commands. Enable `darwin_trap` for the x86-64 trap and carry conventions.
 The separate `darwin_link` feature resolves a single pair of project-built
-images in memory. No feature opens files, maps pages or runs guest code.
+images in memory. Enable `darwin_startup` for the two-library profile.
+It includes `darwin_link`. No feature opens files, maps pages or runs
+guest code.
 
 ## Dynamic client and library
 
@@ -35,6 +37,34 @@ The profile excludes lazy binding, rebases, additional dependencies,
 re-exports, initializers, weak symbols and arbitrary application loading.
 Changes to the linker layout require a fresh review.
 
+## Ordered startup with two libraries
+
+`darwin_startup::resolve(client, [(bindings, d), (reply, r)])` accepts
+the complete files and the two library bases. Either library may come
+first if its base travels with it. Each image needs two pages, one for
+code and one for constant data. The resolver checks alignment, range
+and overlap, then returns absolute addresses for the entry, five
+pointer updates and two initializer calls.
+
+The resolver matches `LC_LOAD_DYLIB` ordinals to `LC_ID_DYLIB` names
+and reads ordinary definitions from each export trie. The client gets
+`_write` and `__exit` from `libanomalous_darwin.dylib` and `___error`
+from `libanomalous_reply.dylib`. The bindings import the Ny write result
+function from the reply library. Its own chained pointer rebases to
+the start of its eight-byte constant in `__TEXT`.
+
+The reply library has no dependencies. The plan places its initializer
+first, followed by the bindings initializer, even when the client lists
+the bindings first. Each PC comes from a single `__init_offsets` entry
+in its defining library and must fall inside that library's code.
+Only this graph, these imports and these pointer roles are supported.
+
+The owner authenticates all three files, checks its other reservations,
+installs every pointer, seals all three constant data pages read-only
+and non-executable, and keeps link-edit data out of the guest. The
+startup shim at the executable entry receives the two PCs in R12 and
+R13 and calls them once in plan order before entering C.
+
 ## Build and test
 
 Run `./setup.sh --components` in the Anomalous root to fetch the reviewed
@@ -54,6 +84,18 @@ headers, chains, exports and placement.
 ```sh
 cargo test --locked -p anomalous-macho-adapter --all-features
 cargo clippy --locked -p anomalous-macho-adapter --all-features --target x86_64-unknown-none -- -D warnings
+```
+
+Two opt-in tests read actual LLD output from the Darwin dimension.
+Build its `check-dynamic` and `check-startup` targets in separate output
+directories. Set the variables below to those absolute directories
+and run from the Anomalous root. These tests check the linked offsets
+at two placements and exercise both orders of the library inputs.
+
+```sh
+export DARWIN_PAIR_DIR=/path/to/target/dynamic
+export DARWIN_STARTUP_DIR=/path/to/target/startup
+cargo test --locked -p anomalous-macho-adapter --features darwin_startup --test linked -- --ignored
 ```
 
 ## Package the source
