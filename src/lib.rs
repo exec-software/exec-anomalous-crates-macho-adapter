@@ -15,6 +15,18 @@
 //! behaviour of real binaries. No Apple source is transcribed here and none is
 //! present in this repository; see ADR 0240 and the project notice.
 
+/// Inert plans for binding the Anomalous Darwin dynamic client and library.
+#[cfg(feature = "darwin_link")]
+pub mod darwin_link;
+
+/// Inert plans for the two-library Darwin startup profile.
+#[cfg(feature = "darwin_startup")]
+pub use darwin_link::startup as darwin_startup;
+
+/// Inert discovery and placement for one PIE and its in-memory library catalog.
+#[cfg(feature = "darwin_discovery")]
+pub use darwin_link::startup::discovery as darwin_discovery;
+
 /// Darwin trap numbering and its carry-flag return contract. Separate from the
 /// image geometry: a loader needs the geometry without the trap ABI.
 #[cfg(feature = "darwin_trap")]
@@ -493,20 +505,7 @@ pub fn inspect(bytes: &[u8]) -> Result<load_plan, error> {
                 if count == segment_limit {
                     return Err(error::segment_count);
                 }
-                let mut name = [0u8; 16];
-                name.copy_from_slice(&command.bytes[8..24]);
-                let entry_segment = segment {
-                    name: short_name { bytes: name },
-                    vm_address: u64_at(command.bytes, 24)?,
-                    vm_size: u64_at(command.bytes, 32)?,
-                    file_offset: u64_at(command.bytes, 40)?,
-                    file_size: u64_at(command.bytes, 48)?,
-                    max_protection: u32_at(command.bytes, 56)?,
-                    initial_protection: u32_at(command.bytes, 60)?,
-                    section_count: u32_at(command.bytes, 64)?,
-                    flags: u32_at(command.bytes, 68)?,
-                };
-                check_segment(&entry_segment, bytes.len())?;
+                let entry_segment = read_segment(&command, bytes.len())?;
                 if count > 0 {
                     let previous = &segments[count - 1];
                     let previous_end = previous
@@ -586,6 +585,25 @@ pub fn inspect(bytes: &[u8]) -> Result<load_plan, error> {
         has_dylinker,
         has_chained_fixups,
     })
+}
+
+// The caller has checked that the segment command contains its fixed header.
+fn read_segment(command: &command<'_>, file_bytes: usize) -> Result<segment, error> {
+    let mut name = [0u8; 16];
+    name.copy_from_slice(&command.bytes[8..24]);
+    let entry_segment = segment {
+        name: short_name { bytes: name },
+        vm_address: u64_at(command.bytes, 24)?,
+        vm_size: u64_at(command.bytes, 32)?,
+        file_offset: u64_at(command.bytes, 40)?,
+        file_size: u64_at(command.bytes, 48)?,
+        max_protection: u32_at(command.bytes, 56)?,
+        initial_protection: u32_at(command.bytes, 60)?,
+        section_count: u32_at(command.bytes, 64)?,
+        flags: u32_at(command.bytes, 68)?,
+    };
+    check_segment(&entry_segment, file_bytes)?;
+    Ok(entry_segment)
 }
 
 fn check_segment(entry: &segment, file_bytes: usize) -> Result<(), error> {

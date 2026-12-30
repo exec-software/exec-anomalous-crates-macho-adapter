@@ -11,6 +11,9 @@ publish = false
 [features]
 default = []
 darwin_trap = []
+darwin_link = []
+darwin_startup = ["darwin_link"]
+darwin_discovery = ["darwin_startup"]
 
 [lib]
 path = "src/lib.rs"
