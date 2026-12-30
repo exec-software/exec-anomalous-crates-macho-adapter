@@ -55,9 +55,61 @@ pub struct discovery_plan {
     /// Number of LC_LOAD_DYLIB commands in the executable.
     pub direct_count: usize,
     imports: client_bindings,
+    client_len: usize,
 }
 
 impl discovery_plan {
+    /// Recognize the returning C startup shim and report the PC immediately
+    /// after its call to the __exit stub. Pass the same immutable bytes used
+    /// for resolve(). The owner still checks identity and the live call site.
+    pub fn main_return(&self, client: &[u8]) -> Option<u64> {
+        // Reserve the guard and errno, require a blank then initialized
+        // marker around calls through R12/R13, and clear both registers.
+        const prefix: [u8; 50] = [
+            0x48, 0x83, 0xec, 0x20, 0xc7, 0x44, 0x24, 0x14, 0xdf, 0x9b, 0x57, 0x13, 0x48, 0x83,
+            0x7c, 0x24, 0x18, 0x00, 0x75, 0x29, 0x41, 0xff, 0xd4, 0x41, 0xff, 0xd5, 0x48, 0xb8,
+            0x02, 0x00, 0x00, 0x64, 0x6e, 0x75, 0x6f, 0x62, 0x48, 0x39, 0x44, 0x24, 0x18, 0x75,
+            0x12, 0x45, 0x31, 0xe4, 0x45, 0x31, 0xed, 0xe8,
+        ];
+        let image = self.images[0];
+        let offset = |pc: u64| usize::try_from(pc.checked_sub(image.base)?).ok();
+        let target = |pc: u64, rel: &[u8]| {
+            pc.checked_add_signed(i32::from_le_bytes(rel.try_into().ok()?) as i64)
+        };
+        let exit_pc = self.entry.checked_add(61)?;
+        let end = exit_pc.checked_add(2)?;
+        if client.len() != self.client_len || self.entry < image.code.start || end >= image.code.end
+        {
+            return None;
+        }
+        let shim = client.get(offset(self.entry)?..offset(end)?)?;
+        // Forward the signed C result in EDI, call __exit, then trap
+        // if it ever returns. Only the two call displacements can vary.
+        if !shim.starts_with(&prefix)
+            || shim[54..57] != [0x89, 0xc7, 0xe8]
+            || shim[61..] != [0x0f, 0x0b]
+        {
+            return None;
+        }
+        let main = target(self.entry + 54, &shim[50..54])?;
+        let stub = target(exit_pc, &shim[57..61])?;
+        let stubs = image.stubs?;
+        let next = stub.checked_add(6)?;
+        if !(end..image.code.end).contains(&main)
+            || stub < stubs.start
+            || next > stubs.end
+            || !(stub - stubs.start).is_multiple_of(6)
+        {
+            return None;
+        }
+        let jump = client.get(offset(stub)?..offset(next)?)?;
+        let slot = target(next, jump.strip_prefix(&[0xff, 0x25])?)?;
+        self.client()
+            .iter()
+            .any(|b| b.symbol == symbol::exit && b.slot == slot)
+            .then_some(exit_pc)
+    }
+
     /// The complete set of client bindings in ascending slot order.
     pub fn client(&self) -> &[binding] {
         match &self.imports {
@@ -103,7 +155,8 @@ fn valid_id(name: &[u8]) -> bool {
 pub fn resolve(client: &[u8], catalog: [&[u8]; 2], seed: u64) -> result<discovery_plan> {
     let [c, d, r] = bases(seed);
     let mut list = layout::header(client, true, 2)?;
-    let (code, text) = layout::text(&mut list, layout::text_profile::discovery)?;
+    let profile = layout::text_profile::discovery;
+    let (code, text) = layout::text(&mut list, profile)?;
     // reserved1 of __stubs follows one indirect entry per GOT slot.
     // Validate the same count in both section sizes, the indirect table,
     // the chain header and the entire walk before returning a plan.
@@ -111,7 +164,7 @@ pub fn resolve(client: &[u8], catalog: [&[u8]; 2], seed: u64) -> result<discover
     if !matches!(count, 2 | 3) {
         return Err(link_error::section);
     }
-    let (stubs, constant) = layout::client_sections(&mut list, text, code.end, count)?;
+    let (stubs, constant) = layout::client_sections(&mut list, text, code.end, count, profile)?;
     let metadata = layout::linkedit(
         &mut list,
         client_base,
@@ -197,5 +250,6 @@ pub fn resolve(client: &[u8], catalog: [&[u8]; 2], seed: u64) -> result<discover
         },
         direct_count,
         imports,
+        client_len: client.len(),
     })
 }

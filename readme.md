@@ -76,9 +76,9 @@ reply, so the reply initializer runs first. The resolver follows each
 ordinal to an exact catalog key and returns both library indices.
 
 The executable entry and section extents come from the files. The
-discovery client may declare one-byte or 16-byte alignment for its
-`__TEXT,__text` section. The file offset and virtual address must
-respect that alignment. All three bases slide within one 2 MiB window
+discovery client may declare one-byte or 16-byte alignment independently
+for `__TEXT,__text` and `__TEXT,__const`. Each file offset and virtual
+address must respect the declared alignment. All three bases slide within one 2 MiB window
 above `0x100000000`. The returned `images` array holds the client,
 bindings and reply placements in address order. Each `span` contains
 absolute user addresses with an exclusive end. The `constant` span
@@ -91,6 +91,18 @@ before publication.
 [ADR 0001](docs/adr/0001-discover-darwin-runtime-dependencies.md)
 explains the placement formula and catalog restrictions. Seeds are
 for reproducibility. No address randomization guarantee is implied.
+
+### Returning C entry
+
+Call `plan.main_return(client)` with the same immutable executable bytes
+passed to `resolve`. For the runtime's `link-main` shim the result is
+`Some(pc)`, where `pc` is the slid address immediately after its call
+to `__exit`. The adapter checks the two initializer calls and guards,
+the direct call into C, the transfer of the return value and the jump
+through the exit import slot. Earlier clients return `None`. The owner
+must still check the program's identity, live return address and result.
+[ADR 0002](docs/adr/0002-recognize-returning-c-entry.md) describes the
+limits of this check.
 
 ## Build and test
 
@@ -124,6 +136,15 @@ export DARWIN_PAIR_DIR=/path/to/target/dynamic
 export DARWIN_STARTUP_DIR=/path/to/target/startup
 export DARWIN_DISCOVERY_DIR=/path/to/target/discovery
 cargo test --locked -p anomalous-macho-adapter --features darwin_discovery --test linked -- --ignored
+```
+
+For the returning entry, point `DARWIN_MAIN_DIR` at the output directory
+of the Darwin runtime's `link-main` target. It must contain the executable
+and both providers from that link.
+
+```sh
+export DARWIN_MAIN_DIR=/path/to/target/main
+cargo test --locked -p anomalous-macho-adapter --features darwin_discovery --test returning -- --ignored
 ```
 
 ## Package the source

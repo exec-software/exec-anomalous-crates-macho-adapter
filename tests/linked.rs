@@ -90,6 +90,7 @@ fn linked_discovery() {
         let c = image(dir, "consumer.macho");
         for (seed, pages) in [(96, [97, 296, 350]), (320, [154, 316, 371])] {
             let plan = resolve(&c, [&r, &b], seed).unwrap();
+            assert_eq!(plan.main_return(&c), None);
             let [cp, dp, rp] = pages.map(|p| 0x1_0000_0000 + p * 4096);
             assert_eq!(plan.images.map(|p| p.base), [cp, dp, rp]);
             assert_eq!(plan.entry, cp + start);

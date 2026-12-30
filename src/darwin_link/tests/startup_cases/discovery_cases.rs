@@ -229,3 +229,87 @@ fn placements_keep_link_edits_and_all_six_pages_in_the_reserved_window() {
         );
     }
 }
+
+#[test]
+fn only_discovery_allows_a_sixteen_byte_aligned_client_constant() {
+    let (b, r) = (dylib(true), dylib(false));
+    for mut c in [indirect(), executable()] {
+        // Offset 1106 is valid only for the old byte-aligned declaration.
+        fields(&mut c, 388, &[4]);
+        assert_eq!(discover(&c, [&b, &r], 96), Err(link_error::section));
+        word(&mut c, 368, client_base + 1120);
+        fields(&mut c, 384, &[1120]);
+        for exponent in [0, 4] {
+            fields(&mut c, 388, &[exponent]);
+            let plan = discover(&c, [&b, &r], 96).unwrap();
+            let image = plan.images[0];
+            assert_eq!(image.constant.unwrap().start, image.base + 1120);
+        }
+        for exponent in [1, 2, 3, 5, 64, u32::MAX] {
+            fields(&mut c, 388, &[exponent]);
+            assert_eq!(discover(&c, [&b, &r], 96), Err(link_error::section));
+        }
+    }
+    let mut c = executable();
+    word(&mut c, 368, client_base + 1120);
+    fields(&mut c, 384, &[1120, 4]);
+    assert_eq!(plan(&c, &b, &r), Err(link_error::section));
+    let mut pair = client();
+    word(&mut pair, 368, client_base + 1120);
+    fields(&mut pair, 384, &[1120, 4]);
+    assert_eq!(resolve(&pair, &library(), base), Err(link_error::section));
+}
+
+// Independent entry at 1024, with one byte of C code and an exit stub
+// after it. The linked C sample has different offsets and a longer body.
+fn returning() -> [u8; client_size] {
+    let mut c = indirect();
+    word(&mut c, 848, 1024);
+    string(
+        &mut c,
+        1024,
+        &[
+            0x48, 0x83, 0xec, 0x20, 0xc7, 0x44, 0x24, 0x14, 0xdf, 0x9b, 0x57, 0x13, 0x48, 0x83,
+            0x7c, 0x24, 0x18, 0x00, 0x75, 0x29, 0x41, 0xff, 0xd4, 0x41, 0xff, 0xd5, 0x48, 0xb8,
+            0x02, 0x00, 0x00, 0x64, 0x6e, 0x75, 0x6f, 0x62, 0x48, 0x39, 0x44, 0x24, 0x18, 0x75,
+            0x12, 0x45, 0x31, 0xe4, 0x45, 0x31, 0xed, 0xe8, 9, 0, 0, 0, 0x89, 0xc7, 0xe8, 3, 0, 0,
+            0, 0x0f, 0x0b, 0xc3, 0xff, 0x25,
+        ],
+    );
+    fields(&mut c, 1090, &[4096 - 1094]);
+    c
+}
+
+#[test]
+fn main_return_binds_every_shim_instruction_and_the_exit_stub_to_the_slid_plan() {
+    let (mut c, b, r) = (returning(), dylib(true), dylib(false));
+    for seed in [0, 96, 320, u64::MAX] {
+        let plan = discover(&c, [&b, &r], seed).unwrap();
+        assert_eq!(plan.main_return(&c), Some(plan.images[0].base + 1085));
+        for at in (1024..1087).chain(1088..1094) {
+            c[at] ^= 1;
+            assert_eq!(plan.main_return(&c), None, "client byte {at}");
+            c[at] ^= 1;
+        }
+        for end in 0..c.len() {
+            assert_eq!(plan.main_return(&c[..end]), None);
+        }
+    }
+}
+
+#[test]
+fn main_return_follows_the_import_instead_of_assuming_the_first_stub() {
+    let (mut c, b, r) = (returning(), dylib(true), dylib(false));
+    let plan = discover(&c, [&b, &r], 0).unwrap();
+    // Point the call at the second stub, and the stub at the write slot.
+    fields(&mut c, 1081, &[1094 - 1085]);
+    string(&mut c, 1094, &[0xff, 0x25]);
+    fields(&mut c, 1096, &[4104 - 1100]);
+    assert_eq!(plan.main_return(&c), None);
+    fields(&mut c, 1096, &[4096 - 1100]);
+    assert_eq!(plan.main_return(&c), Some(plan.entry + 61));
+    for value in [0, 8, 10, i32::MAX as u32, i32::MIN as u32, u32::MAX] {
+        fields(&mut c, 1074, &[value]);
+        assert_eq!(plan.main_return(&c), None);
+    }
+}
