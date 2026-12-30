@@ -79,11 +79,29 @@ pub(super) fn section(
     Ok(file..end)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum text_profile {
     library,
     client,
     #[cfg(feature = "darwin_discovery")]
     discovery,
+}
+
+impl text_profile {
+    // Clang uses byte or 16-byte alignment depending on the function
+    // optimization and the size of a static array. Bound the exponent
+    // before section() uses it as a shift count.
+    fn alignment(self, _record: &[u8]) -> result<u32> {
+        match self {
+            Self::library => Ok(4),
+            Self::client => Ok(0),
+            #[cfg(feature = "darwin_discovery")]
+            Self::discovery => match u32_at(_record, 52)? {
+                value @ (0 | 4) => Ok(value),
+                _ => Err(link_error::section),
+            },
+        }
+    }
 }
 
 pub(super) fn text<'a>(
@@ -110,17 +128,7 @@ pub(super) fn text<'a>(
         vm_prot_read | vm_prot_execute,
         if client { 3 } else { 1 },
     )?;
-    // Clang's size and speed optimizations can produce different x86-64
-    // function alignment. Check the exponent before section shifts by it.
-    let align = match profile {
-        text_profile::library => 4,
-        text_profile::client => 0,
-        #[cfg(feature = "darwin_discovery")]
-        text_profile::discovery => match u32_at(text, 52)? {
-            value @ (0 | 4) => value,
-            _ => return Err(link_error::section),
-        },
-    };
+    let align = profile.alignment(text)?;
     let code = section(
         &text[..80],
         b"__TEXT",
@@ -141,6 +149,7 @@ pub(super) fn client_sections(
     text: &[u8],
     end_of_code: u64,
     imports: u32,
+    profile: text_profile,
 ) -> result<(Range<u64>, Range<u64>)> {
     let base = client_base;
     let stubs = section(
@@ -152,7 +161,16 @@ pub(super) fn client_sections(
         2,
         (imports, 6),
     )?;
-    let data = section(&text[160..], b"__TEXT", b"__const", base, 0, 0, (0, 0))?;
+    let record = &text[160..];
+    let data = section(
+        record,
+        b"__TEXT",
+        b"__const",
+        base,
+        0,
+        profile.alignment(record)?,
+        (0, 0),
+    )?;
     let got = region(
         list,
         b"__DATA_CONST",
@@ -333,7 +351,7 @@ pub(super) fn prefix(bytes: &[u8], client: bool) -> result<(metadata<'_>, comman
     let mut list = header(bytes, client, pages)?;
     let (code, text) = text(&mut list, profile)?;
     if client {
-        client_sections(&mut list, text, code.end, 3)?;
+        client_sections(&mut list, text, code.end, 3, profile)?;
     }
     let metadata = linkedit(&mut list, base, pages * page_bytes, code, counts)?;
     if client {
